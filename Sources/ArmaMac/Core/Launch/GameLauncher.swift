@@ -7,6 +7,7 @@ struct GameLauncher: Sendable {
         case noInstallation
         case noExecutable
         case noWineRuntime
+        case installationOffline(String)
         case launchFailed(String)
 
         var errorDescription: String? {
@@ -17,6 +18,12 @@ struct GameLauncher: Sendable {
                 "The selected Arma 3 folder has no runnable game binary."
             case .noWineRuntime:
                 "This install needs CrossOver or Wine to run, and neither was found."
+            case let .installationOffline(path):
+                if let problem = OfflineLibrary.classify(path) {
+                    problem.message
+                } else {
+                    "The Arma 3 folder is gone: \(path)"
+                }
             case let .launchFailed(reason):
                 "Arma 3 could not be started: \(reason)"
             }
@@ -31,9 +38,11 @@ struct GameLauncher: Sendable {
         connect: ConnectTarget?,
         linkedMods: [String: URL]
     ) throws -> LaunchPlan {
-        guard let executable = installation.executable(
-            battlEye: options.useBattlEye, prefer64Bit: options.prefer64Bit
-        ) else { throw LaunchError.noExecutable }
+        guard installation.isReachable else {
+            throw LaunchError.installationOffline(installation.directory.path(percentEncoded: false))
+        }
+        guard let executable = installation.executable(for: options)
+        else { throw LaunchError.noExecutable }
 
         var arguments = options.gameArguments()
         if let connect { arguments.append(contentsOf: connect.arguments()) }

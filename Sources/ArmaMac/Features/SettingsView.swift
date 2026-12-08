@@ -23,8 +23,13 @@ struct GeneralSettingsTab: View {
         Form {
             Section("Installation") {
                 if app.installations.isEmpty {
-                    Text("No Arma 3 install detected.")
-                        .foregroundStyle(.secondary)
+                    if let problem = app.driveProblem {
+                        Label(problem.message, systemImage: "externaldrive.badge.xmark")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("No Arma 3 install detected.")
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     Picker("Arma 3", selection: Binding(
                         get: { app.selectedInstallation },
@@ -35,8 +40,11 @@ struct GeneralSettingsTab: View {
                         }
                     }
                 }
-                Button("Search for installs again") {
-                    Task { await app.detectInstallations(); await app.rescanMods() }
+                HStack {
+                    Button("Search for installs again") {
+                        Task { await app.detectInstallations(); await app.rescanMods() }
+                    }
+                    Button("Choose Arma 3 folder…") { chooseInstallFolder() }
                 }
 
                 if let installation = app.selectedInstallation {
@@ -47,11 +55,51 @@ struct GeneralSettingsTab: View {
                             .lineLimit(2)
                             .truncationMode(.head)
                     }
+                    if let volume = installation.volume {
+                        LabeledContent("Drive") {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Label(volume.summary, systemImage: volume.symbol)
+                                if let free = volume.availableBytes, free > 0 {
+                                    Text("\(Format.bytes(free)) free")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                     LabeledContent("Runtime") {
                         Text(runtimeDescription(installation.container))
                     }
                     LabeledContent("Binaries") {
                         Text(installation.executables.map(\.kind.displayName).joined(separator: ", "))
+                    }
+                    if installation.executables.contains(where: { $0.kind.isNative }) {
+                        Picker("Build to launch", selection: $app.settings.launchOptions.macBuild) {
+                            ForEach(MacBuild.allCases) { build in
+                                Text(build.title).tag(build)
+                            }
+                        }
+                        Text(app.settings.launchOptions.macBuild.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    appleSiliconRow
+                }
+
+                ForEach(app.settings.customInstallPaths, id: \.self) { path in
+                    LabeledContent("Added by hand") {
+                        HStack {
+                            Text(path)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                            Button {
+                                Task { await app.removeCustomInstallation(path) }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
             }
@@ -99,6 +147,52 @@ struct GeneralSettingsTab: View {
         .formStyle(.grouped)
     }
 
+    /// Status and fix for the Apple Silicon build's macOS 27 crash.
+    @ViewBuilder
+    private var appleSiliconRow: some View {
+        @Bindable var app = app
+        switch app.appleSiliconStatus {
+        case .notNeeded:
+            EmptyView()
+        case .patched:
+            LabeledContent("Apple Silicon build") {
+                Label("Fixed for macOS 27", systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
+            }
+        case .needsPatch:
+            LabeledContent("Apple Silicon build") {
+                HStack {
+                    Label("Crashes on macOS 27", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Button(app.isPatchingAppleSilicon ? "Fixing…" : "Fix") {
+                        Task { await app.fixAppleSiliconBuild() }
+                    }
+                    .disabled(app.isPatchingAppleSilicon)
+                }
+            }
+        case .unknownBuild:
+            LabeledContent("Apple Silicon build") {
+                Text("Unknown build — not patched. Use the Intel build.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if app.appleSiliconStatus != .notNeeded {
+            Toggle(
+                "Fix the Apple Silicon build automatically after Steam updates",
+                isOn: $app.settings.autoFixAppleSiliconBuild
+            )
+        }
+    }
+
+    private func chooseInstallFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose the “Arma 3” folder (…/steamapps/common/Arma 3), on any drive"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await app.addCustomInstallation(url) }
+    }
+
     private func runtimeDescription(_ container: RuntimeContainer) -> String {
         switch container {
         case .native: "Native macOS build"
@@ -139,6 +233,11 @@ struct ParametersSettingsTab: View {
 
             Section("Game") {
                 Toggle("Enable BattlEye", isOn: options.useBattlEye)
+                Picker("Mac build", selection: options.macBuild) {
+                    ForEach(MacBuild.allCases) { build in
+                        Text(build.title).tag(build)
+                    }
+                }
                 Toggle("Prefer 64-bit binary", isOn: options.prefer64Bit)
                 Toggle("Check signatures", isOn: options.checkSignatures)
                 Toggle("Allow file patching", isOn: options.filePatching)

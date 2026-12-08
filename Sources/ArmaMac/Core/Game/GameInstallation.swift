@@ -100,10 +100,19 @@ struct GameInstallation: Hashable, Sendable, Identifiable {
     /// With BattlEye on, a build that cannot do BattlEye is heavily penalised — picking the
     /// faster Apple Silicon binary would otherwise get the player rejected by almost every
     /// public server. With BattlEye off, the arm64 build wins on Apple Silicon.
-    func executable(battlEye: Bool, prefer64Bit: Bool = true) -> GameExecutable? {
+    func executable(
+        battlEye: Bool, prefer64Bit: Bool = true, macBuild: MacBuild = .automatic
+    ) -> GameExecutable? {
         func rank(_ executable: GameExecutable) -> Int {
             var score = 0
             let kind = executable.kind
+
+            // An explicit build choice beats every heuristic below.
+            switch macBuild {
+            case .automatic: break
+            case .intel: if kind == .macOSIntel { score += 1_000 }
+            case .appleSilicon: if kind == .macOSAppleSilicon { score += 1_000 }
+            }
 
             if battlEye {
                 if !kind.supportsBattlEye { score -= 100 }
@@ -122,13 +131,28 @@ struct GameInstallation: Hashable, Sendable, Identifiable {
         return executables.max { rank($0) < rank($1) }
     }
 
+    /// The binary a launch with these options would start.
+    func executable(for options: LaunchOptions) -> GameExecutable? {
+        executable(
+            battlEye: options.useBattlEye,
+            prefer64Bit: options.prefer64Bit,
+            macBuild: options.macBuild
+        )
+    }
+
     /// Set when the build we would launch cannot satisfy a BattlEye check.
     func battlEyeUnavailable(for options: LaunchOptions) -> Bool {
-        guard options.useBattlEye else { return false }
-        guard let executable = executable(
-            battlEye: options.useBattlEye, prefer64Bit: options.prefer64Bit
-        ) else { return false }
+        guard options.useBattlEye || options.macBuild == .appleSilicon else { return false }
+        guard let executable = executable(for: options) else { return false }
         return !executable.kind.supportsBattlEye
+    }
+
+    /// The disk the game is on. Nil when the folder is unreachable (drive ejected).
+    var volume: StorageVolume? { StorageVolume(containing: directory) }
+
+    /// False once the drive holding the game has gone away.
+    var isReachable: Bool {
+        FileManager.default.fileExists(atPath: directory.path(percentEncoded: false))
     }
 
     var displayName: String {

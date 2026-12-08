@@ -31,9 +31,59 @@ struct SteamLibrary: Hashable, Sendable, Identifiable {
 
     var displayName: String {
         switch container {
-        case .native: "Steam (macOS)"
+        case .native:
+            // Say which disk: with libraries on two drives "Steam (macOS)" twice is useless.
+            if let volume = StorageVolume(containing: root) {
+                volume.isExternal ? "Steam · \(volume.name) (external)" : "Steam · \(volume.name)"
+            } else {
+                "Steam (macOS)"
+            }
         case let .crossover(bottle, _): "CrossOver · \(bottle)"
         case let .wine(name, _, _): "Wine · \(name)"
+        }
+    }
+}
+
+/// A Steam library holding Arma 3 that the launcher cannot reach right now.
+struct OfflineLibrary: Hashable, Sendable {
+    enum Reason: Hashable, Sendable {
+        /// The drive is not plugged in.
+        case notConnected
+        /// The drive is mounted, but macOS has not allowed the launcher to read it.
+        case accessDenied
+    }
+
+    var root: URL
+    var volumeName: String
+    var reason: Reason = .notConnected
+
+    /// Classifies a path that should exist but does not, or nil when it is reachable or
+    /// on the boot disk.
+    static func classify(_ path: String) -> OfflineLibrary? {
+        if let name = StorageVolume.offlineVolumeName(for: path) {
+            return OfflineLibrary(root: URL(filePath: path), volumeName: name)
+        }
+        if let name = StorageVolume.accessDeniedVolumeName(for: path) {
+            return OfflineLibrary(
+                root: URL(filePath: path), volumeName: name, reason: .accessDenied
+            )
+        }
+        return nil
+    }
+
+    var message: String {
+        switch reason {
+        case .notConnected:
+            "Arma 3 is on “\(volumeName)”, which is not connected. Plug it in — the launcher picks it up by itself."
+        case .accessDenied:
+            "macOS is blocking access to “\(volumeName)”. Allow ArmaMac in System Settings › Privacy & Security › Files and Folders › Removable Volumes."
+        }
+    }
+
+    var title: String {
+        switch reason {
+        case .notConnected: "“\(volumeName)” is not connected"
+        case .accessDenied: "No permission to read “\(volumeName)”"
         }
     }
 }
@@ -97,6 +147,12 @@ struct SteamLocator: Sendable {
             }
         }
 
+        // Drives Steam does not list (another Mac's library, a fresh `SteamLibrary` folder
+        // copied over) still count: an external disk plugged in is enough.
+        for root in externalSteamRoots() {
+            add(SteamLibrary(root: root, container: .native))
+        }
+
         for container in discoverWineContainers() {
             guard let prefix = container.prefix else { continue }
             for root in steamRoots(inPrefix: prefix) where isSteamRoot(root) {
@@ -147,14 +203,64 @@ struct SteamLocator: Sendable {
         return containers
     }
 
+    /// Steam libraries on mounted external drives, found by their conventional names.
+    func externalSteamRoots() -> [URL] {
+        StorageVolume.mountedExternalRoots().flatMap { volume in
+            [
+                volume.appending(path: "SteamLibrary"),
+                volume.appending(path: "Steam"),
+                volume.appending(path: "Games/SteamLibrary"),
+                volume.appending(path: "Games/Steam"),
+                volume,
+            ]
+        }
+        .filter(isSteamRoot)
+    }
+
+    /// Steam libraries that hold Arma 3 but sit on a drive that is not plugged in.
+    ///
+    /// Steam keeps listing a library in `libraryfolders.vdf` after its drive is ejected,
+    /// with the apps it held. That is how the launcher can say "Arma 3 is on Beta 2TB,
+    /// connect it" instead of a bare "no install found".
+    func offlineLibraries() -> [OfflineLibrary] {
+        var found: [OfflineLibrary] = []
+        var seen = Set<String>()
+        for steamRoot in nativeSteamRoots() {
+            let vdf = steamRoot.appending(path: "steamapps/libraryfolders.vdf")
+            guard let parsed = try? ValveKeyValues.parse(contentsOf: vdf),
+                  let folders = parsed["libraryfolders"]?.objectValue
+            else { continue }
+            for entry in folders.values {
+                guard let path = entry["path"]?.stringValue, !path.isEmpty,
+                      entry["apps"]?.objectValue?[Arma3.appIDString] != nil,
+                      let offline = OfflineLibrary.classify(path),
+                      seen.insert(path).inserted
+                else { continue }
+                found.append(offline)
+            }
+        }
+        return found
+    }
+
     // MARK: - Arma 3
 
     /// Arma 3 install folders across all libraries, best candidate first.
-    func discoverInstallations(in libraries: [SteamLibrary]) -> [GameInstallation] {
+    ///
+    /// `customDirectories` are folders the user picked by hand. They are accepted whether
+    /// or not they sit inside a Steam library.
+    func discoverInstallations(
+        in libraries: [SteamLibrary], customDirectories: [URL] = []
+    ) -> [GameInstallation] {
         var seen = Set<String>()
-        return libraries.compactMap { library -> GameInstallation? in
-            let directory = armaDirectory(in: library)
-            guard let directory, fileManager.fileExists(atPath: directory.path(percentEncoded: false))
+        var candidates: [(URL, SteamLibrary)] = libraries.compactMap { library in
+            armaDirectory(in: library).map { ($0, library) }
+        }
+        for directory in customDirectories {
+            candidates.append((directory, Self.library(forGameDirectory: directory)))
+        }
+
+        return candidates.compactMap { directory, library -> GameInstallation? in
+            guard fileManager.fileExists(atPath: directory.path(percentEncoded: false))
             else { return nil }
             // Two libraries can point at the same folder; only surface it once.
             guard seen.insert(Self.pathKey(directory)).inserted else { return nil }
@@ -175,6 +281,23 @@ struct SteamLocator: Sendable {
         }
     }
 
+    /// The library a hand-picked game folder belongs to: the enclosing
+    /// `…/steamapps/common/<game>` root when there is one, otherwise the folder's parent.
+    static func library(forGameDirectory directory: URL) -> SteamLibrary {
+        let common = directory.deletingLastPathComponent()
+        let steamapps = common.deletingLastPathComponent()
+        if common.lastPathComponent.lowercased() == "common",
+           steamapps.lastPathComponent.lowercased() == "steamapps" {
+            return SteamLibrary(root: steamapps.deletingLastPathComponent(), container: .native)
+        }
+        return SteamLibrary(root: common, container: .native)
+    }
+
+    /// Whether a folder the user picked looks like Arma 3.
+    static func isArmaDirectory(_ url: URL) -> Bool {
+        !GameExecutable.discover(in: url, container: .native).isEmpty
+    }
+
     /// Reads `installdir` from the app manifest, falling back to the conventional name.
     func armaDirectory(in library: SteamLibrary) -> URL? {
         let manifestDir = (try? ValveKeyValues.parse(contentsOf: library.appManifest))?
@@ -190,7 +313,7 @@ struct SteamLocator: Sendable {
 
     // MARK: - Roots
 
-    private func nativeSteamRoots() -> [URL] {
+    func nativeSteamRoots() -> [URL] {
         [
             home.appending(path: "Library/Application Support/Steam"),
             home.appending(path: "Library/Application Support/Steam/Steam.AppBundle/Steam"),

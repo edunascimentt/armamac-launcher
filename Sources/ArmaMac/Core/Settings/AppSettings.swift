@@ -8,6 +8,10 @@ struct AppSettings: Codable, Sendable, Equatable {
 
     // Game
     var selectedInstallationPath: String?
+    /// Arma folders added by hand, for installs no Steam library lists.
+    var customInstallPaths: [String] = []
+    /// Patch `ArmA3 AS Native.app` for macOS 27 automatically before launching it.
+    var autoFixAppleSiliconBuild = true
     var launchMode: LaunchMode = .modded
     var launchOptions = LaunchOptions()
     var launchThroughSteam = false
@@ -65,6 +69,10 @@ struct AppSettings: Codable, Sendable, Equatable {
         lastSection = value(.lastSection, fallback.lastSection)
         selectedInstallationPath = try? container.decodeIfPresent(
             String.self, forKey: .selectedInstallationPath
+        )
+        customInstallPaths = value(.customInstallPaths, fallback.customInstallPaths)
+        autoFixAppleSiliconBuild = value(
+            .autoFixAppleSiliconBuild, fallback.autoFixAppleSiliconBuild
         )
         launchMode = value(.launchMode, fallback.launchMode)
         launchOptions = value(.launchOptions, fallback.launchOptions)

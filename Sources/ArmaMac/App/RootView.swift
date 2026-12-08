@@ -100,7 +100,9 @@ struct RootView: View {
 
     /// The window subtitle carries what will launch, so no view has to spend space on it.
     private var subtitle: String {
-        guard let installation = app.selectedInstallation else { return "No Arma 3 install found" }
+        guard let installation = app.selectedInstallation else {
+            return app.missingDriveName.map { "Connect “\($0)” to play" } ?? "No Arma 3 install found"
+        }
         let mods = app.settings.launchMode == .vanilla
             ? "Vanilla"
             : "\(app.library.enabledMods.count) mods"
@@ -236,6 +238,14 @@ struct RootView: View {
                     }
                 }
                 if !app.installations.isEmpty { Divider() }
+                Button("Choose Folder…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.message = "Choose the “Arma 3” folder, on any drive"
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    Task { await app.addCustomInstallation(url) }
+                }
                 Button("Search Again…") {
                     Task { await app.detectInstallations(); await app.rescanMods() }
                 }
@@ -265,6 +275,11 @@ struct RootView: View {
 
             Toggle("Launch Through Steam", isOn: $app.settings.launchThroughSteam)
             Toggle("BattlEye", isOn: $app.settings.launchOptions.useBattlEye)
+            Picker("Build", selection: $app.settings.launchOptions.macBuild) {
+                ForEach(MacBuild.allCases) { build in
+                    Text(build.title).tag(build)
+                }
+            }
             Toggle("Windowed", isOn: $app.settings.launchOptions.windowed)
 
             Divider()

@@ -88,10 +88,38 @@ not interchangeable:
 | `ArmA3.app` | x86-64 (non-native) | ✅ supported |
 | `ArmA3 AS Native.app` | arm64 (experimental) | ❌ **not supported** |
 
-Almost every public Arma 3 server enforces BattlEye, so the launcher picks the Intel build
-whenever BattlEye is on, and only prefers the faster arm64 build when you turn BattlEye off.
-If the arm64 build is the only one installed, the game still starts, but the Play screen and
-the join sheet warn that BattlEye-protected servers will refuse the connection.
+Almost every public Arma 3 server enforces BattlEye, so on **Automatic** the launcher picks
+the Intel build whenever BattlEye is on, and only prefers the faster arm64 build when you turn
+BattlEye off. Joining a BattlEye server always uses the Intel build. The **Build** picker (Play
+menu, Settings) pins either one. If the arm64 build is the only one installed, the game still
+starts, but the Play screen and the join sheet warn that BattlEye-protected servers will refuse
+the connection.
+
+**Apple Silicon build on macOS 27.** `ArmA3 AS Native.app` crashes at launch on macOS 27
+(SIGSEGV at `0x10`): its eON wrapper maps the Windows game at a hard-coded `0x300000000`, which
+macOS 27's dyld shared cache now always covers. The launcher detects this and moves the base to
+`0x7800000000` (one instruction and one data word), then re-signs the bundle ad hoc with its
+original entitlements. It runs before launch — so a Steam update or "Verify integrity" that
+restores the original is handled on the next Play — or from **Settings ▸ General ▸ Fix**. The
+untouched binary is kept in `~/Library/Application Support/ArmaMac/AppleSiliconPatch/`. Builds
+whose bytes are not where the fix expects them are left alone.
+
+### Internal disk or external drive
+Arma 3 is ~45 GB and often lives on an external drive, so the launcher treats drives as
+first-class:
+
+- Every Steam library in `libraryfolders.vdf` is scanned, plus `SteamLibrary`/`Steam` folders
+  on any connected drive that Steam does not list, plus folders picked with **Choose Arma 3
+  folder…**.
+- The install shows which disk it is on (internal/external, file system, free space).
+- If the drive holding Arma is unplugged, the launcher says so by name — "Arma 3 is on
+  “Beta 2TB”, which is not connected" — instead of "no install found", and keeps remembering
+  that install. Plugging the drive in is enough: mounts and unmounts trigger a rescan.
+- External drives are "removable volumes" to macOS privacy. If access was denied, the launcher
+  says that (with a button to the right System Settings pane) rather than calling the drive
+  missing, and rechecks when you come back to it.
+- Launching checks the folder is still there, so an ejected drive gives a clear error.
+- exFAT drives store metadata in `._*` files; the Apple Silicon fix clears them before signing.
 
 Workshop mods are symlinked into `<Arma 3>/!Workshop` before launch — the same approach
 arma3-unix-launcher uses. It keeps `-mod=` short and, under Wine, keeps every mod on one drive
@@ -114,7 +142,8 @@ a free-form field. The exact command line is shown before you launch and can be 
 ## Requirements
 
 - macOS 14 or later
-- Xcode 16+ to build (developed against Xcode 26 / Swift 6)
+- Xcode 16+ to build (developed against Xcode 26 / Swift 6) — or only the Command Line
+  Tools, with `build.sh`
 - Arma 3 installed via Steam — natively, or in a CrossOver/Whisky bottle
 - The Steam client, signed in to an account that owns Arma 3, for the server list and for
   installing mods
@@ -144,6 +173,18 @@ borrow the dylib from. Favourites, recents and direct connect always work regard
 ---
 
 ## Building
+
+Without Xcode, using the Command Line Tools only:
+
+```sh
+./build.sh             # build/ArmaMac.app
+./build.sh --install   # and copy it to ~/Applications
+```
+
+`build.sh` picks the newest installed macOS SDK that can compile SwiftUI with the tools at
+hand (the macOS 27 SDK's `@State` macro needs Xcode's plugin) and signs the app ad hoc.
+
+With Xcode:
 
 ```sh
 brew install xcodegen      # once

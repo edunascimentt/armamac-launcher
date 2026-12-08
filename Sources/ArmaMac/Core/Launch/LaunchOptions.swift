@@ -32,6 +32,46 @@ struct LaunchOptions: Codable, Hashable, Sendable {
     /// BattlEye is required by most public servers; disabling it needs the non-BE binary.
     var useBattlEye = true
     var prefer64Bit = true
+    /// Which of the Mac port's two builds to start. `automatic` follows the BattlEye switch.
+    var macBuild: MacBuild = .automatic
+
+    init() {}
+
+    /// Decoded leniently, like `AppSettings`: a key added in a later version must not reset
+    /// every other launch option to its default.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = LaunchOptions()
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? container.decodeIfPresent(T.self, forKey: key)) ?? fallback
+        }
+        func optional<T: Decodable>(_ key: CodingKeys, _: T.Type) -> T? {
+            (try? container.decodeIfPresent(T.self, forKey: key)) ?? nil
+        }
+
+        skipIntro = value(.skipIntro, fallback.skipIntro)
+        noSplash = value(.noSplash, fallback.noSplash)
+        noPause = value(.noPause, fallback.noPause)
+        windowed = value(.windowed, fallback.windowed)
+        noLogs = value(.noLogs, fallback.noLogs)
+        showScriptErrors = value(.showScriptErrors, fallback.showScriptErrors)
+        filePatching = value(.filePatching, fallback.filePatching)
+        checkSignatures = value(.checkSignatures, fallback.checkSignatures)
+        enableHyperThreading = value(.enableHyperThreading, fallback.enableHyperThreading)
+        hugePages = value(.hugePages, fallback.hugePages)
+        emptyWorld = value(.emptyWorld, fallback.emptyWorld)
+        maxMemoryMB = optional(.maxMemoryMB, Int.self)
+        cpuCount = optional(.cpuCount, Int.self)
+        extraThreads = optional(.extraThreads, Int.self)
+        maxVRAMMB = optional(.maxVRAMMB, Int.self)
+        mallocLibrary = optional(.mallocLibrary, String.self)
+        profileName = optional(.profileName, String.self)
+        profilesDirectory = optional(.profilesDirectory, String.self)
+        customParameters = value(.customParameters, fallback.customParameters)
+        useBattlEye = value(.useBattlEye, fallback.useBattlEye)
+        prefer64Bit = value(.prefer64Bit, fallback.prefer64Bit)
+        macBuild = value(.macBuild, fallback.macBuild)
+    }
 
     /// Renders the switches (not the mods or the connect info) as command-line arguments.
     func gameArguments() -> [String] {
@@ -86,6 +126,35 @@ struct LaunchOptions: Codable, Hashable, Sendable {
         }
         if !current.isEmpty { arguments.append(current) }
         return arguments
+    }
+}
+
+/// The Mac port ships two builds of the same game. See `GameExecutable.Kind`.
+enum MacBuild: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// Intel build when BattlEye is on, Apple Silicon build when it is off.
+    case automatic
+    /// `ArmA3.app` — x86-64 under Rosetta, with BattlEye. Steam's "Play Arma 3".
+    case intel
+    /// `ArmA3 AS Native.app` — arm64, no BattlEye. Steam's "Launch experimental Apple
+    /// silicon native".
+    case appleSilicon
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .intel: "Intel + BattlEye (online)"
+        case .appleSilicon: "Apple Silicon native (no BattlEye)"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .automatic: "Intel build while BattlEye is on, Apple Silicon build when it is off."
+        case .intel: "ArmA3.app under Rosetta. Joins BattlEye servers — almost all of them."
+        case .appleSilicon: "ArmA3 AS Native.app. Runs natively, but BattlEye servers refuse it."
+        }
     }
 }
 

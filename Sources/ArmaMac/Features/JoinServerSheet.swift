@@ -16,7 +16,7 @@ struct JoinServerSheet: View {
         guard join.server.battlEye else { return false }
         guard let installation = app.selectedInstallation,
               let executable = installation.executable(
-                  battlEye: true, prefer64Bit: app.settings.launchOptions.prefer64Bit
+                  for: app.launchOptions(requireBattlEye: true)
               )
         else { return false }
         return !executable.kind.supportsBattlEye

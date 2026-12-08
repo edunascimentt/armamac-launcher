@@ -18,11 +18,38 @@ final class AppModel {
 
     private(set) var installations: [GameInstallation] = []
     private(set) var libraries: [SteamLibrary] = []
+    /// Libraries holding Arma 3 on drives that are not plugged in right now.
+    private(set) var offlineLibraries: [OfflineLibrary] = []
     var selectedInstallation: GameInstallation? {
         didSet {
-            settings.selectedInstallationPath = selectedInstallation?
+            if selectedInstallation?.directory != oldValue?.directory {
+                refreshAppleSiliconStatus()
+            }
+            // A fallback picked while the usual drive is unplugged must not overwrite the
+            // remembered choice, or plugging the drive back in would not switch back.
+            guard persistsSelection, let selectedInstallation else { return }
+            settings.selectedInstallationPath = selectedInstallation
                 .directory.path(percentEncoded: false)
         }
+    }
+    private var persistsSelection = true
+
+    /// State of the macOS 27 fix for the Apple Silicon build of the selected install.
+    private(set) var appleSiliconStatus: AppleSiliconPatch.Status = .notNeeded
+    private(set) var isPatchingAppleSilicon = false
+
+    /// The remembered install's drive, when it is unplugged or unreadable.
+    private(set) var driveProblem: OfflineLibrary?
+
+    var missingDriveName: String? { driveProblem?.volumeName }
+
+    private func computeDriveProblem() -> OfflineLibrary? {
+        if let saved = settings.selectedInstallationPath,
+           !installations.contains(where: { $0.directory.path(percentEncoded: false) == saved }),
+           let problem = OfflineLibrary.classify(saved) {
+            return problem
+        }
+        return installations.isEmpty ? offlineLibraries.first : nil
     }
 
     let library = ModLibraryModel()
@@ -70,6 +97,7 @@ final class AppModel {
         isBootstrapped = true
         installTerminationHandler()
         observeGameLifecycle()
+        observeDrives()
 
         // A finished download changes what is on disk, so rescan instead of making the
         // user press Rescan before their new mods show up.
@@ -116,13 +144,19 @@ final class AppModel {
     /// Rescans the filesystem for Steam libraries and Arma installs.
     func detectInstallations() async {
         let locator = self.locator
+        let custom = settings.customInstallPaths.map { URL(filePath: $0) }
         let found = await Task.detached(priority: .userInitiated) {
             let libraries = locator.discoverLibraries()
-            return (libraries, locator.discoverInstallations(in: libraries))
+            return (
+                libraries,
+                locator.discoverInstallations(in: libraries, customDirectories: custom),
+                locator.offlineLibraries()
+            )
         }.value
 
         libraries = found.0
         installations = found.1
+        offlineLibraries = found.2
         // The Steam client route needs libsteam_api.dylib, which ships with the game.
         let dylib = SteamClientServerList.locateDylib(installations: installations)
         browser.steamDylib = dylib
@@ -133,17 +167,137 @@ final class AppModel {
                $0.directory.path(percentEncoded: false) == saved
            }) {
             selectedInstallation = match
+        } else if let saved = settings.selectedInstallationPath,
+                  OfflineLibrary.classify(saved) != nil {
+            // The usual drive is unplugged: use what is here, but keep remembering it.
+            persistsSelection = false
+            selectedInstallation = installations.first
+            persistsSelection = true
         } else {
+            // The remembered folder is gone for good (the game was moved): follow it.
             selectedInstallation = installations.first
         }
 
         gameSettings.refresh(installation: selectedInstallation)
         refreshGameRunning()
+        refreshAppleSiliconStatus()
 
-        if installations.isEmpty {
-            statusMessage = "No Arma 3 install found. Add one in Settings."
+        driveProblem = computeDriveProblem()
+        // The drive problem has its own banner; the status line only covers the rest.
+        if installations.isEmpty, driveProblem == nil {
+            statusMessage = "No Arma 3 install found. Choose its folder in Settings."
         } else {
             statusMessage = nil
+        }
+    }
+
+    // MARK: - Drives
+
+    /// Rescans when a drive comes or goes, so plugging in the external disk is enough.
+    private func observeDrives() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didRenameVolumeNotification,
+        ] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    Task {
+                        let before = self.selectedInstallation?.directory
+                        await self.detectInstallations()
+                        if self.selectedInstallation?.directory != before {
+                            await self.rescanMods()
+                        }
+                    }
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recheckDriveIfNeeded() }
+        }
+    }
+
+    /// Rechecks a blocked or missing drive whenever the launcher comes back to the front:
+    /// allowing access in System Settings sends no notification of its own.
+    func recheckDriveIfNeeded() {
+        guard driveProblem != nil || installations.isEmpty else { return }
+        Task {
+            await detectInstallations()
+            if selectedInstallation != nil { await rescanMods() }
+        }
+    }
+
+    /// Adds an Arma 3 folder by hand. Returns false when it does not contain the game.
+    @discardableResult
+    func addCustomInstallation(_ url: URL) async -> Bool {
+        guard SteamLocator.isArmaDirectory(url) else {
+            alert = AlertPayload(
+                title: "Not an Arma 3 folder",
+                message: "“\(url.lastPathComponent)” has no ArmA3.app or ArmA3 AS Native.app inside. Choose the “Arma 3” folder in steamapps/common."
+            )
+            return false
+        }
+        let path = url.path(percentEncoded: false)
+        if !settings.customInstallPaths.contains(path) {
+            settings.customInstallPaths.append(path)
+        }
+        settings.selectedInstallationPath = path
+        await detectInstallations()
+        await rescanMods()
+        return true
+    }
+
+    func removeCustomInstallation(_ path: String) async {
+        settings.customInstallPaths.removeAll { $0 == path }
+        await detectInstallations()
+        await rescanMods()
+    }
+
+    // MARK: - Apple Silicon build on macOS 27
+
+    func refreshAppleSiliconStatus() {
+        guard let installation = selectedInstallation,
+              let patch = AppleSiliconPatch.forInstallation(installation)
+        else {
+            appleSiliconStatus = .notNeeded
+            return
+        }
+        let status = patch.status()
+        appleSiliconStatus = status
+    }
+
+    /// Patches `ArmA3 AS Native.app` so it starts on macOS 27. Returns true on success.
+    @discardableResult
+    func fixAppleSiliconBuild() async -> Bool {
+        guard let installation = selectedInstallation,
+              let patch = AppleSiliconPatch.forInstallation(installation),
+              !isPatchingAppleSilicon
+        else { return false }
+
+        isPatchingAppleSilicon = true
+        statusMessage = "Fixing the Apple Silicon build for macOS 27…"
+        defer { isPatchingAppleSilicon = false }
+
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            Result { try patch.apply() }
+        }.value
+        refreshAppleSiliconStatus()
+
+        switch result {
+        case .success:
+            statusMessage = nil
+            return true
+        case let .failure(error):
+            statusMessage = nil
+            alert = AlertPayload(
+                title: "Could not fix the Apple Silicon build",
+                message: error.localizedDescription
+            )
+            return false
         }
     }
 
@@ -199,14 +353,56 @@ final class AppModel {
         )
     }
 
+    /// Options for one launch. Joining a BattlEye server on the automatic build forces
+    /// BattlEye on, or the arm64 build would start and the server would kick it.
+    func launchOptions(requireBattlEye: Bool) -> LaunchOptions {
+        var options = settings.launchOptions
+        if requireBattlEye, options.macBuild == .automatic { options.useBattlEye = true }
+        return options
+    }
+
     @discardableResult
-    func launch(mode: LaunchMode? = nil, connect: ConnectTarget? = nil) -> Bool {
+    func launch(
+        mode: LaunchMode? = nil, connect: ConnectTarget? = nil, requireBattlEye: Bool = false
+    ) -> Bool {
         guard let installation = selectedInstallation else {
-            alert = AlertPayload(
-                title: "No Arma 3 install",
-                message: GameLauncher.LaunchError.noInstallation.localizedDescription
-            )
+            let message = driveProblem?.message
+                ?? GameLauncher.LaunchError.noInstallation.localizedDescription
+            alert = AlertPayload(title: "No Arma 3 install", message: message)
             return false
+        }
+        guard installation.isReachable else {
+            alert = AlertPayload(
+                title: "Arma 3 is unavailable",
+                message: GameLauncher.LaunchError.installationOffline(
+                    installation.directory.path(percentEncoded: false)
+                ).localizedDescription
+            )
+            Task { await detectInstallations() }
+            return false
+        }
+
+        let options = launchOptions(requireBattlEye: requireBattlEye)
+
+        // The Apple Silicon build crashes at start on macOS 27 until patched. Patch first,
+        // then come back here — the launch itself is quick, the patch takes a few seconds.
+        if installation.executable(for: options)?.kind == .macOSAppleSilicon {
+            refreshAppleSiliconStatus()
+            if appleSiliconStatus == .needsPatch {
+                guard settings.autoFixAppleSiliconBuild else {
+                    alert = AlertPayload(
+                        title: "The Apple Silicon build needs a fix",
+                        message: "On macOS 27 it crashes at launch until patched. Use “Fix Apple Silicon build” in Settings, or pick the Intel build."
+                    )
+                    return false
+                }
+                Task {
+                    if await fixAppleSiliconBuild() {
+                        launch(mode: mode, connect: connect, requireBattlEye: requireBattlEye)
+                    }
+                }
+                return true
+            }
         }
 
         // Steam treats an open API session as "the game is running", which confuses the
@@ -233,7 +429,7 @@ final class AppModel {
             let plan = try launcher.makePlan(
                 installation: installation,
                 mods: mods,
-                options: settings.launchOptions,
+                options: options,
                 connect: connect,
                 linkedMods: linked
             )
@@ -360,7 +556,11 @@ final class AppModel {
         let target = ConnectTarget(address: server.address, password: password)
         // A server dictates its own mod set, so joining always runs the modded path —
         // even if the launcher is parked on Vanilla for solo play.
-        launch(mode: server.mods.isEmpty ? settings.launchMode : .modded, connect: target)
+        launch(
+            mode: server.mods.isEmpty ? settings.launchMode : .modded,
+            connect: target,
+            requireBattlEye: server.battlEye
+        )
         pendingJoin = nil
     }
 

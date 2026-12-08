@@ -155,10 +155,8 @@ struct HomeView: View {
     /// Which install and executable a launch would actually use.
     private var runtimeSummary: String {
         guard let installation = app.selectedInstallation else { return "No installation found" }
-        guard let executable = installation.executable(
-            battlEye: app.settings.launchOptions.useBattlEye,
-            prefer64Bit: app.settings.launchOptions.prefer64Bit
-        ) else { return installation.library.displayName }
+        guard let executable = installation.executable(for: app.settings.launchOptions)
+        else { return installation.library.displayName }
         return "\(installation.library.displayName) · \(executable.kind.displayName)"
     }
 
@@ -196,7 +194,28 @@ struct HomeView: View {
     private var attentionItems: [AttentionItem] {
         var items: [AttentionItem] = []
 
-        if app.installations.isEmpty {
+        if let problem = app.driveProblem {
+            let denied = problem.reason == .accessDenied
+            items.append(
+                AttentionItem(
+                    id: "drive",
+                    symbol: denied ? "lock.fill" : "externaldrive.badge.xmark",
+                    tint: .orange,
+                    title: problem.title,
+                    message: problem.message,
+                    actionTitle: denied ? "Open Privacy Settings" : "Search again",
+                    action: {
+                        if denied {
+                            NSWorkspace.shared.open(URL(string:
+                                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+                            )!)
+                        } else {
+                            Task { await app.detectInstallations(); await app.rescanMods() }
+                        }
+                    }
+                )
+            )
+        } else if app.installations.isEmpty {
             items.append(
                 AttentionItem(
                     id: "install",
@@ -249,6 +268,34 @@ struct HomeView: View {
                     message: outdated.prefix(3).map(\.name).joined(separator: ", "),
                     actionTitle: "Update all",
                     action: { app.updateOutdatedMods() }
+                )
+            )
+        }
+
+        let launchesAppleSilicon = app.selectedInstallation?
+            .executable(for: app.settings.launchOptions)?.kind == .macOSAppleSilicon
+        if launchesAppleSilicon, app.appleSiliconStatus == .needsPatch {
+            items.append(
+                AttentionItem(
+                    id: "aspatch",
+                    symbol: "wrench.and.screwdriver.fill",
+                    tint: .orange,
+                    title: "The Apple Silicon build crashes on macOS 27",
+                    message: app.settings.autoFixAppleSiliconBuild
+                        ? "It is fixed automatically when you press Play, or fix it now."
+                        : "Fix it before launching, or switch to the Intel build.",
+                    actionTitle: app.isPatchingAppleSilicon ? "Fixing…" : "Fix now",
+                    action: { Task { await app.fixAppleSiliconBuild() } }
+                )
+            )
+        } else if launchesAppleSilicon, app.appleSiliconStatus == .unknownBuild {
+            items.append(
+                AttentionItem(
+                    id: "aspatch",
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    title: "This Apple Silicon build may crash on macOS 27",
+                    message: "The built-in fix does not know this game version. Use the Intel build if it does not start."
                 )
             )
         }
@@ -641,16 +688,27 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 10) {
                 cardHeader("Where ArmaMac looks", symbol: "magnifyingglass")
                 Text("""
-                The native Steam library, plus Steam installs inside CrossOver and Whisky \
-                bottles. If Arma 3 lives somewhere else, add that folder in Settings.
+                Every Steam library — on the internal disk or an external drive — plus \
+                Steam folders on any connected drive and installs inside CrossOver and \
+                Whisky bottles. If Arma 3 lives somewhere else, choose its folder.
                 """)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                Button("Search again") {
-                    Task { await app.detectInstallations(); await app.rescanMods() }
+                HStack {
+                    Button("Search again") {
+                        Task { await app.detectInstallations(); await app.rescanMods() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("Choose Arma 3 folder…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.message = "Choose the “Arma 3” folder, on any drive"
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
+                        Task { await app.addCustomInstallation(url) }
+                    }
                 }
-                .buttonStyle(.borderedProminent)
             }
         }
     }
